@@ -1,133 +1,142 @@
 # tempo-cli
 
-CLI nhỏ để xem giờ được book, giờ đã log trên **Tempo Timesheets (Jira Cloud)** và log giờ từ terminal. Dùng được riêng lẻ, hoặc làm một mảnh trong bộ tool/skill của Claude Code.
+A small command-line client for **Tempo Timesheets (Jira Cloud)**: see the hours you are booked for, the hours you have logged, and log time from the terminal. It works on its own, or as one piece of a Claude Code toolkit.
 
-- Gọi Tempo REST API v4 (`https://api.tempo.io/4`) bằng **Tempo API token** cá nhân.
-- **Chỉ làm việc với Tempo.** Tempo chỉ biết issue **id dạng số** (`74929`), không biết key (`DMAGENTOBE-8`) hay tên issue; việc đổi id ↔ key là của Jira (ví dụ connector Jira của Claude), không thuộc tool này.
-- Một file Python 3.8+, chỉ dùng thư viện chuẩn, không phải `pip install` gì.
-- Chỉ chạy khi được gọi: không daemon, không chạy ngầm.
+- Calls the Tempo REST API v4 (`https://api.tempo.io/4`) with your personal **Tempo API token**.
+- **Tempo only.** Tempo knows issues by their **numeric id** (`74929`), not by key (`PROJ-8`) or title. Converting between id and key is Jira's job (for example the Jira connector in Claude), not this tool's.
+- One Python 3.8+ file using only the standard library: nothing to `pip install`.
+- Runs only when called: no daemon, nothing in the background.
+- Stable `--json` output and exit codes for scripts and AI agents.
+
+> The CLI's own messages (help text, errors, summaries) are in Vietnamese. Commands, flags and JSON keys are in English.
+
+![Python](https://img.shields.io/badge/Python-3.8+-3776ab?logo=python&logoColor=white)
+![Tempo](https://img.shields.io/badge/Tempo-API_v4-0052cc?logo=jira&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
 
 ---
 
-## Cài đặt
+## Install
 
 ```bash
-git clone <url-repo> ~/tempo-cli
+git clone https://github.com/viet132pham/tempo-cli.git ~/tempo-cli
 chmod 755 ~/tempo-cli/tempo
 mkdir -p ~/.local/bin
-ln -s ~/tempo-cli/tempo ~/.local/bin/tempo   # ~/.local/bin phải nằm trong PATH
+ln -s ~/tempo-cli/tempo ~/.local/bin/tempo   # ~/.local/bin must be on your PATH
 tempo --version
 ```
 
-> Shebang là `#!/usr/bin/python3 -I`. Nếu `python3` nằm chỗ khác thì chạy `python3 -I ~/tempo-cli/tempo ...`.
+> The shebang is `#!/usr/bin/python3 -I`. If your `python3` lives elsewhere, run `python3 -I ~/tempo-cli/tempo ...`.
 
-## Tạo token
+## Create a token
 
-Jira → **Tempo → Settings → API Integration → New Token** → **Custom Access**, chỉ tick:
+Jira → **Tempo → Settings → API Integration → New Token** → **Custom Access**, and tick only:
 
-| Quyền | Dùng cho |
+| Scope | Used by |
 |---|---|
 | View plans | `tempo plans`, `tempo day` |
-| View worklogs | `tempo worklogs`, `tempo day`, kiểm tra trước khi log |
+| View worklogs | `tempo worklogs`, `tempo day`, the check before logging |
 | View accounts | `tempo accounts` |
-| Manage worklogs | `tempo log` (chỉ khi muốn log giờ từ CLI) |
+| Manage worklogs | `tempo log` (only if you want to log time from the CLI) |
 
-Chọn thời hạn ngắn (ví dụ 90 ngày). Thiếu quyền thì lệnh báo `HTTP 403 ... token thiếu quyền (scope)`.
+Pick a short expiry (for example 90 days). A missing scope shows up as an `HTTP 403` scope error.
 
-## Đăng nhập
+## Log in
 
-Chạy **trong terminal của bạn**, không nhờ AI chạy hộ:
+Run this **in your own terminal**, not through an AI agent:
 
 ```bash
 tempo login
 ```
 
-| Câu hỏi | Nhập |
+| Prompt | Enter |
 |---|---|
-| Tempo API token | Dán token (gõ ẩn). Đã có token cũ thì Enter để giữ |
-| Jira accountId | Jira → avatar → **Profile**, phần cuối URL `…/people/<accountId>` (dán cả URL cũng được). Tempo không có API "tôi là ai" nên phải nhập một lần |
+| Tempo API token | Paste the token (typed hidden). Press Enter to keep an existing one |
+| Jira accountId | Jira → avatar → **Profile**, the last part of the URL `…/people/<accountId>` (pasting the whole URL works too). Tempo has no "who am I" endpoint, so this is asked once |
 
-Script gọi thử API, đúng thì mới lưu vào `~/.config/tempo/` (thư mục `700`): `token` (`600`) và `config.json` (URL + accountId).
+The token is tested against the API first and saved only if it works, in `~/.config/tempo/` (folder mode `700`): `token` (mode `600`) and `config.json` (API URL + accountId).
 
-Data center khác (EU/US) thì dùng `tempo login --url https://api.eu.tempo.io/4`.
+For another data centre (EU/US) use `tempo login --url https://api.eu.tempo.io/4`.
 
-## Các lệnh
+## Commands
 
-Khoảng ngày (cho `plans`, `worklogs`): `--date D` | `--week` | `--from D --to D`, với `D` là `today`, `yesterday` hoặc `YYYY-MM-DD`. Mặc định hôm nay, tối đa 62 ngày.
+Date ranges (for `plans`, `worklogs`): `--date D` | `--week` | `--from D --to D`, where `D` is `today`, `yesterday` or `YYYY-MM-DD`. Default: today; at most 62 days.
 
-Mọi lệnh có `--json` (xem [Dùng trong script / AI](#dùng-trong-script--ai)); `day`, `plans`, `worklogs` có thêm `--raw` để in dữ liệu gốc từ Tempo API khi cần debug.
+Every command supports `--json` (see [Use from scripts and AI agents](#use-from-scripts-and-ai-agents)); `day`, `plans` and `worklogs` also accept `--raw` to print the original Tempo API data for debugging.
 
-### Đọc
+### Read
 
-| Lệnh | Tác dụng |
+| Command | What it does |
 |---|---|
-| `tempo me` | Kiểm tra token, accountId, số giờ đã log hôm nay |
-| `tempo day [D]` | Một ngày: giờ cần làm, giờ được book, giờ đã log, còn thiếu |
-| `tempo plans [khoảng]` | Giờ được book theo ngày (đã tính plan lặp hàng tuần) |
-| `tempo worklogs [khoảng]` | Worklog theo ngày: giờ bắt đầu, thời lượng, issue id, Log type, mô tả |
-| `tempo attrs` | Các trường của worklog (Log type, OT Type) và giá trị hợp lệ |
-| `tempo accounts [--q chuỗi]` | Danh sách Tempo account |
+| `tempo me` | Checks the token and accountId, and shows hours logged today |
+| `tempo day [D]` | One day: required hours, booked hours, logged hours, what is left |
+| `tempo plans [range]` | Booked hours per day (recurring weekly plans included) |
+| `tempo worklogs [range]` | Worklogs per day: start time, duration, issue id, log type, description |
+| `tempo attrs` | Worklog attributes configured in your Tempo (for example *Log type*, *OT Type*) and their allowed values |
+| `tempo accounts [--q text]` | Tempo accounts |
 
 ```text
 $ tempo day
-# 2026-11-16 (Mon) — cần 7h45m · book 2h45m · đã log 5m · còn 7h40m
+# 2026-11-16 (Mon) — required 7h45m · booked 2h45m · logged 5m · left 7h40m
 
-Được book:
+Booked:
   2h45m   09:00  issue 78879
 
-Đã log:
-  08:00  5m      issue 74929    [Làm task] #150656  Test tempo-cli
+Logged:
+  08:00  5m      issue 74929    [Development] #150656  Test tempo-cli
 ```
 
-### Ghi: log giờ
+*(Output translated for this README; the real labels are in Vietnamese.)*
+
+### Write: log time
 
 ```bash
-tempo log <issue_id> <thời lượng> --desc "<mô tả>" [--type "Làm task"] [--ot OT-CS] [--date D] [--start HH:MM] [--dry-run]
+tempo log <issue_id> <duration> --desc "<description>" [--type "<log type>"] [--ot <ot type>] [--date D] [--start HH:MM] [--dry-run]
 ```
 
-Tương ứng với form **Log Time** trên Tempo:
+It mirrors Tempo's **Log Time** form:
 
-| Form | Tham số |
+| Form field | Argument |
 |---|---|
-| Work item | `issue_id` dạng số (bắt buộc) |
-| Date | `--date` (mặc định hôm nay) |
-| Time spent | `2h`, `30m`, `1h30m`, `1.5h` (bắt buộc) |
-| Start time | `--start HH:MM`; bỏ trống = ngay sau worklog cuối trong ngày, chưa có thì `08:00` |
-| Description | `--desc` (bắt buộc) |
-| Log type | `--type`, mặc định `Làm task`. Gõ không dấu cũng được: `--type "review code"` |
-| OT Type | `--ot OT-CS` / `--ot OT-SD` (chỉ khi là giờ OT) |
+| Work item | numeric `issue_id` (required) |
+| Date | `--date` (default today) |
+| Time spent | `2h`, `30m`, `1h30m`, `1.5h` (required) |
+| Start time | `--start HH:MM`; if omitted, right after the day's last worklog, or `08:00` if there is none |
+| Description | `--desc` (required) |
+| Log type | `--type`; the default is the value set in `DEFAULT_LOG_TYPE` at the top of the script. Matching ignores case and Vietnamese accents. Run `tempo attrs` to see your company's values |
+| OT Type | `--ot` (only for overtime; values come from `tempo attrs`) |
 
-- Log vào **task thật**, không phải issue booking (issue của plan).
-- Luôn in tóm tắt trước khi gửi (issue, giờ, Log type, giờ đã log trong ngày trước → sau). `--dry-run` chỉ in, không gửi.
-- Thiếu trường bắt buộc nào (theo cấu hình Tempo của công ty) thì tool báo lỗi, không gửi.
-- Không có lệnh sửa/xóa worklog: sửa trên giao diện Tempo.
+- Log time against the **real task**, not the booking issue of a plan.
+- A summary is always printed before sending (issue, time, log type, hours logged that day before → after). `--dry-run` prints it without sending.
+- If a field your Tempo marks as required is missing, the tool stops with an error and sends nothing.
+- There is no edit or delete command: change worklogs in the Tempo UI.
 
-**Lấy issue id từ key** (khi gõ tay): mở `https://<jira-site>/rest/api/3/issue/<KEY>?fields=id` trên trình duyệt đang đăng nhập Jira, lấy giá trị `"id"`. Hoặc xem `tempo worklogs`: worklog cũ có mô tả `Working on work item <KEY>` cho biết id của key đó.
+**Finding the issue id for a key** (by hand): open `https://<jira-site>/rest/api/3/issue/<KEY>?fields=id` in a browser where you are logged in to Jira and read `"id"`. Or check `tempo worklogs`: an older worklog described as `Working on work item <KEY>` shows the id of that key.
 
 ```bash
-tempo log 74929 1h30m --desc "Working on work item DMAGENTOBE-8" --dry-run
-tempo log 74929 1h30m --desc "Working on work item DMAGENTOBE-8"
-tempo log 80123 30m --desc "Review PR" --type "Review code" --start 14:00
+tempo log 74929 1h30m --desc "Working on work item PROJ-8" --dry-run
+tempo log 74929 1h30m --desc "Working on work item PROJ-8"
+tempo log 80123 30m --desc "Review PR" --type "Code review" --start 14:00
 ```
 
-## Dùng trong script / AI
+## Use from scripts and AI agents
 
-Script, skill hay AI ghép tool này với tool khác (Jira, Mattermost...) thì đọc `--json`, không đọc text. Ví dụ một skill: `tempo day --json` → lấy `issueId` → tra key/tên qua Jira → hiển thị; hoặc tra key → id qua Jira → `tempo log <id> ... --json`.
+Scripts, skills and agents that combine this tool with others (Jira, Mattermost…) should read `--json`, not the text output. For example: `tempo day --json` → take each `issueId` → look up key and title in Jira → display; or key → id via Jira → `tempo log <id> ... --json`.
 
-**Exit code**
+**Exit codes**
 
-| Code | Nghĩa | Ví dụ |
+| Code | Meaning | Examples |
 |---|---|---|
 | `0` | OK | |
-| `1` | Lỗi khi chạy | API lỗi, mất mạng, token thiếu quyền (403) |
-| `2` | Sai cú pháp / dữ liệu nhập | Ngày, thời lượng, Log type sai; truyền key thay vì id |
-| `3` | Cần đăng nhập | Chưa `tempo login`, token hết hạn → người dùng tự chạy `tempo login` |
+| `1` | Runtime error | API error, network down, token missing a scope (403) |
+| `2` | Bad input | Invalid date, duration or log type; a key passed instead of an id |
+| `3` | Login needed | `tempo login` never run, or token expired → the user runs `tempo login` |
 
-Lỗi luôn in ra stderr dạng `Lỗi: ...`; stdout chỉ có kết quả.
+Errors always go to stderr; stdout carries only results.
 
-**Cấu trúc `--json`** (thời gian tính bằng giây; trường không biết thì là `null`):
+**`--json` output** (durations in seconds; unknown fields are `null`):
 
-| Lệnh | Trả về |
+| Command | Returns |
 |---|---|
 | `me` | `version`, `tempo.{ok, url}`, `accountId`, `loggedTodaySeconds` |
 | `day` | `date`, `weekday`, `requiredSeconds`, `bookedSeconds`, `loggedSeconds`, `remainingSeconds`, `bookings[]`, `worklogs[]` |
@@ -135,61 +144,61 @@ Lỗi luôn in ra stderr dạng `Lỗi: ...`; stdout chỉ có kết quả.
 | `worklogs` | `from`, `to`, `totalSeconds`, `worklogs[]` |
 | `attrs` | `[{key, name, type, required, values[]}]` |
 | `accounts` | `[{key, name, status}]` |
-| `log` | `dryRun`, `createdId` (null khi dry-run), `worklog{issueId, date, startTime, startTimeSource, seconds, description, attributes}`, `loggedBeforeSeconds`, `loggedAfterSeconds` |
+| `log` | `dryRun`, `createdId` (`null` on a dry run), `worklog{issueId, date, startTime, startTimeSource, seconds, description, attributes}`, `loggedBeforeSeconds`, `loggedAfterSeconds` |
 
-- Worklog: `id`, `issueId`, `date`, `startTime` (HH:MM), `seconds`, `description`, `attributes` (`{"Log type": "Làm task"}`).
-- Booking / plan: `planId`, `itemType` (`ISSUE`/`PROJECT`), `itemId`, `issueId` (khi là issue), `date`, `startTime`, `seconds`, `description`.
+- Worklog: `id`, `issueId`, `date`, `startTime` (HH:MM), `seconds`, `description`, `attributes` (for example `{"Log type": "<value>"}`).
+- Booking / plan: `planId`, `itemType` (`ISSUE`/`PROJECT`), `itemId`, `issueId` (for issues), `date`, `startTime`, `seconds`, `description`.
 
-## Dùng với Claude Code
+## Use with Claude Code
 
-Claude gọi `tempo` qua Bash tool rồi đọc output. Thêm rule từ [`claude-settings.example.json`](claude-settings.example.json) vào `~/.claude/settings.json` (merge vào mảng có sẵn, đừng ghi đè cả file):
+Claude calls `tempo` through its Bash tool and reads the output. Merge the rules from [`claude-settings.example.json`](claude-settings.example.json) into the existing arrays of `~/.claude/settings.json` (do not overwrite the whole file):
 
-| Nhóm | Lệnh | Hiệu lực |
+| Group | Commands | Effect |
 |---|---|---|
-| `allow` | `me`, `day`, `plans`, `worklogs`, `attrs`, `accounts` | Chỉ đọc, Claude chạy luôn |
-| `ask` | `log` (kể cả `--dry-run`), `logout` | Lần nào cũng hỏi bạn duyệt |
-| `deny` | `login`, đọc `~/.config/tempo/` | Claude không tự đăng nhập, không đọc được token |
+| `allow` | `me`, `day`, `plans`, `worklogs`, `attrs`, `accounts` | Read-only; Claude runs them without asking |
+| `ask` | `log` (including `--dry-run`), `logout` | You approve every call |
+| `deny` | `login`, reading `~/.config/tempo/` | Claude cannot log in on its own or read the token |
 
-## Bảo mật
+## Security
 
-- Token có quyền theo scope đã chọn, dưới danh nghĩa của bạn. Không dùng trên máy người khác truy cập được tài khoản của bạn.
-- Không commit token: nằm ở `~/.config/tempo/`, ngoài repo, `.gitignore` cũng đã chặn.
-- Worklog ảnh hưởng timesheet và KPI: luôn xem tóm tắt trước khi log. Tool không có lệnh submit period.
-- Tool chỉ gọi URL thuộc Tempo API đã cấu hình (kể cả link phân trang).
-- `tempo logout` chỉ xóa token trên máy. Muốn vô hiệu hẳn: Tempo → Settings → API Integration → Revoke.
+- The token acts on your behalf within the scopes you chose. Do not use it on a machine where other people can access your account.
+- Never commit the token: it lives in `~/.config/tempo/`, outside the repo, and `.gitignore` blocks it too.
+- Worklogs feed timesheets and KPIs: always read the summary before logging. The tool has no command to submit a period.
+- The tool only calls URLs under the configured Tempo API base (pagination links included).
+- `tempo logout` only deletes the local token. To revoke it for good: Tempo → Settings → API Integration → Revoke.
 
-## Xử lý lỗi
+## Troubleshooting
 
-| Lỗi | Nguyên nhân | Cách xử lý |
+| Error | Cause | Fix |
 |---|---|---|
-| `Chưa cấu hình` / `Chưa đăng nhập` | Chưa chạy `tempo login` | Chạy `tempo login` |
-| `Tempo token hết hạn, bị thu hồi hoặc sai` | Token hết hạn / bị revoke | Tạo token mới, `tempo login` |
-| `HTTP 403 ... thiếu quyền (scope)` | Token không có quyền cho lệnh đó | Tạo token mới có quyền cần thiết |
-| `Tempo cần issue id dạng số` | Truyền key `DMAGENTOBE-8` | Đổi key sang id (xem mục log giờ) |
-| `Log type không có giá trị '…'` | Gõ sai Log type | Xem `tempo attrs` |
+| Not configured / not logged in | `tempo login` was never run | Run `tempo login` |
+| Token expired, revoked or wrong | Token expired or revoked | Create a new token, run `tempo login` |
+| `HTTP 403` scope error | The token lacks the scope for that command | Create a token with the needed scope |
+| "Tempo needs a numeric issue id" | A key like `PROJ-8` was passed | Convert the key to its id (see *Log time*) |
+| Unknown log type value | Log type typed wrong | Check the values with `tempo attrs` |
 
-## Giới hạn
+## Limitations
 
-- Chỉ hiện issue id, không có key/tên issue (thuộc Jira).
-- Không đọc "activities" (các khối gợi ý trên calendar Tempo), chỉ đọc plan và worklog.
-- Chưa hỗ trợ: sửa/xóa worklog, submit/approve period.
+- Shows issue ids only, not keys or titles (that is Jira's data).
+- Does not read Tempo "activities" (the suggestion blocks on the Tempo calendar), only plans and worklogs.
+- Not supported yet: editing or deleting worklogs, submitting or approving periods.
 
-## Cấu trúc
+## Project layout
 
 ```text
 tempo-cli/
-├── tempo                         # script chính (Python 3.8+, stdlib)
-├── claude-settings.example.json  # rule permission cho Claude Code
-├── tests/test_tempo.py           # test offline (không gọi mạng)
+├── tempo                         # the CLI (Python 3.8+, standard library only)
+├── claude-settings.example.json  # Claude Code permission rules
+├── tests/test_tempo.py           # offline tests (no network calls)
 ├── README.md
 └── .gitignore
 
-~/.config/tempo/                  # tạo khi login, KHÔNG nằm trong repo
-├── config.json                   # URL API + accountId
+~/.config/tempo/                  # created on login, NOT in the repo
+├── config.json                   # API URL + accountId
 └── token                         # Tempo API token (600)
 ```
 
-Chạy test:
+Run the tests:
 
 ```bash
 cd ~/tempo-cli && python3 -I -m unittest discover -s tests -v
