@@ -1,4 +1,4 @@
-"""Test offline cho tempo-cli (không gọi mạng, không đọc token). Chạy: python3 -I -m unittest discover -s tests -v"""
+"""Offline tests for tempo-cli (no network, no token). Run: python3 -I -m unittest discover -s tests -v"""
 import argparse
 import contextlib
 import importlib.machinery
@@ -35,7 +35,7 @@ CONF = {"account_id": "5f1a2b3c4d5e6f7a8b9c0d1e"}
 
 
 class FakeClient:
-    """Thay Client: ghi lại request, trả dữ liệu giả."""
+    """Stand-in Client: records requests, returns fake data."""
 
     base = "https://api.tempo.io/4"
 
@@ -50,14 +50,14 @@ class FakeClient:
         if method == "POST" and path == "/worklogs":
             self.posted.append(body)
             return {"tempoWorklogId": 999}
-        raise AssertionError("request không mong đợi: %s %s" % (method, path))
+        raise AssertionError("unexpected request: %s %s" % (method, path))
 
     def paged(self, path, params):
         if path.startswith("/worklogs/user/"):
             return iter([dict(w) for w in WORKLOGS])
         if path.startswith("/plans/user/"):
             return iter([dict(PLAN)])
-        raise AssertionError("paged không mong đợi: %s" % path)
+        raise AssertionError("unexpected paged call: %s" % path)
 
 
 def run(cmd, cli=None, **kw):
@@ -134,7 +134,7 @@ class DayTest(unittest.TestCase):
 
     def test_text(self):
         text = run(t.cmd_day, day="2026-11-16", json=False, raw=False)
-        self.assertIn("book 2h45m · đã log 1h30m · còn 6h15m", text)
+        self.assertIn("booked 2h45m · logged 1h30m · left 6h15m", text)
         self.assertIn("09:00  issue 78879", text)
 
 
@@ -151,7 +151,7 @@ class LogTest(unittest.TestCase):
         body = cli.posted[0]
         self.assertEqual(out["createdId"], 999)
         self.assertEqual((body["issueId"], body["description"]), (78737, "Fix header"))
-        self.assertEqual(body["startTime"], "09:30:00")  # sau worklog cuối (09:00 + 30m)
+        self.assertEqual(body["startTime"], "09:30:00")  # after the last worklog (09:00 + 30m)
         self.assertEqual(body["attributes"], [{"key": "_testlogtype_", "value": "id-task"}])
         self.assertEqual(out["worklog"]["startTimeSource"], "after_last_worklog")
         self.assertEqual((out["loggedBeforeSeconds"], out["loggedAfterSeconds"]), (5400, 7200))

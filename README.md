@@ -8,8 +8,6 @@ A small command-line client for **Tempo Timesheets (Jira Cloud)**: see the hours
 - Runs only when called: no daemon, nothing in the background.
 - Stable `--json` output and exit codes for scripts and AI agents.
 
-> The CLI's own messages (help text, errors, summaries) are in Vietnamese. Commands, flags and JSON keys are in English.
-
 ![Python](https://img.shields.io/badge/Python-3.8+-3776ab?logo=python&logoColor=white)
 ![Tempo](https://img.shields.io/badge/Tempo-API_v4-0052cc?logo=jira&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
@@ -86,8 +84,6 @@ Logged:
   08:00  5m      issue 74929    [Development] #150656  Test tempo-cli
 ```
 
-*(Output translated for this README; the real labels are in Vietnamese.)*
-
 ### Write: log time
 
 ```bash
@@ -103,7 +99,7 @@ It mirrors Tempo's **Log Time** form:
 | Time spent | `2h`, `30m`, `1h30m`, `1.5h` (required) |
 | Start time | `--start HH:MM`; if omitted, right after the day's last worklog, or `08:00` if there is none |
 | Description | `--desc` (required) |
-| Log type | `--type`; the default is the value set in `DEFAULT_LOG_TYPE` at the top of the script. Matching ignores case and Vietnamese accents. Run `tempo attrs` to see your company's values |
+| Log type | `--type`; the default is the value set in `DEFAULT_LOG_TYPE` at the top of the script. Matching ignores case and Vietnamese accents (`lam task` matches `Làm task`). Run `tempo attrs` to see your company's values |
 | OT Type | `--ot` (only for overtime; values come from `tempo attrs`) |
 
 - Log time against the **real task**, not the booking issue of a plan.
