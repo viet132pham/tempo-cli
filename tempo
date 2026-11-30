@@ -1,0 +1,742 @@
+#!/usr/bin/python3 -I
+"""tempo - CLI tối giản cho Tempo Timesheets Cloud (REST API v4, API token). Chỉ làm việc với Tempo.
+
+Đọc:  tempo me | tempo day [ngày] | tempo plans [khoảng ngày] | tempo worklogs [khoảng ngày]
+      tempo attrs | tempo accounts [--q chuỗi]
+Ghi:  tempo log <issue_id> <thời lượng> --desc "<mô tả>" [--type "Làm task"] [--ot OT-CS]
+                [--date D] [--start HH:MM] [--dry-run]
+Auth: tempo login | tempo logout   (chỉ chạy trong terminal của bạn)
+
+Khoảng ngày: --date D | --week | --from D --to D   (D = today | yesterday | YYYY-MM-DD; mặc định hôm nay)
+Tempo chỉ biết issue id dạng số; đổi id <-> key (SHOP-739) là việc của Jira, không thuộc tool này.
+Mọi lệnh có --json (cấu trúc gọn, ổn định cho script/AI). Exit: 0 OK, 1 lỗi, 2 sai cú pháp/dữ liệu nhập, 3 cần login.
+Token lưu ở ~/.config/tempo/token (chmod 600).
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import sys
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+VERSION = "1.3.0"
+CONF_DIR = os.path.expanduser("~/.config/tempo")
+CONF_FILE = os.path.join(CONF_DIR, "config.json")
+TOKEN_FILE = os.path.join(CONF_DIR, "token")
+DEFAULT_URL = "https://api.tempo.io/4"
+DEFAULT_START = "08:00"
+LOG_TYPE_ATTR = "Log type"
+OT_ATTR = "OT Type"
+DEFAULT_LOG_TYPE = "Làm task"
+TIMEOUT = 20
+PAGE_LIMIT = 1000
+MAX_RANGE_DAYS = 62
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_AUTH = 3
+USER_AGENT = "tempo-cli/%s (personal Tempo CLI)" % VERSION
+ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9:\-]{10,128}$")
+DURATION_RE = re.compile(r"^(?:(\d+(?:\.\d+)?)h)?(?:(\d+)m)?$")
+
+
+class TempoError(Exception):
+    """Lỗi khi chạy (API, mạng...). Message đã an toàn để in ra. Exit 1."""
+
+    exit_code = EXIT_ERROR
+
+
+class UsageError(TempoError):
+    """Dữ liệu nhập sai (ngày, thời lượng, issue...). Exit 2."""
+
+    exit_code = EXIT_USAGE
+
+
+class AuthError(TempoError):
+    """Chưa đăng nhập, token sai/hết hạn. Exit 3."""
+
+    exit_code = EXIT_AUTH
+
+
+# --------------------------------------------------------------------------- config
+
+def load_json(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def write_private(path: str, content: str) -> None:
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    os.chmod(CONF_DIR, 0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(path, 0o600)
+
+
+def read_secret(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def require_account_id(conf: Dict[str, Any]) -> str:
+    account_id = conf.get("account_id", "")
+    if not account_id:
+        raise AuthError("Thiếu accountId. Chạy trong terminal: tempo login")
+    return account_id
+
+
+# --------------------------------------------------------------------------- http
+
+def http_error_detail(e: urllib.error.HTTPError) -> str:
+    text = e.read().decode(errors="replace")
+    try:
+        payload = json.loads(text or "{}")
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    errors = payload.get("errors")
+    messages = [m["message"] for m in errors if isinstance(m, dict) and m.get("message")] \
+        if isinstance(errors, list) else []
+    if payload.get("message"):
+        messages.append(str(payload["message"]))
+    detail = "; ".join(messages)
+    if not detail:
+        snippet = re.sub(r"<[^>]+>", " ", text)
+        detail = re.sub(r"\s+", " ", snippet).strip()[:200] or str(e.reason)
+    if e.code == 403:
+        detail += " — token thiếu quyền (scope) cho thao tác này"
+
+    return "HTTP %s: %s" % (e.code, detail)
+
+
+class Client:
+    """Tempo API v4."""
+
+    def __init__(self, base_url: str, token: str) -> None:
+        self.base = base_url.rstrip("/")
+        self.token = token
+
+    def request(self, method: str, path: str, params: Optional[Dict[str, Any]] = None, body: Any = None) -> Any:
+        url = path if path.startswith("https://") else self.base + path
+        if not url.startswith(self.base + "/"):
+            raise TempoError("Từ chối gọi URL ngoài %s: %s" % (self.base, url))
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Accept", "application/json")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", USER_AGENT)
+        req.add_header("Authorization", "Bearer " + self.token)
+        try:
+            resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise AuthError("Tempo token hết hạn, bị thu hồi hoặc sai. Chạy trong terminal: tempo login") from None
+            raise TempoError("Tempo " + http_error_detail(e)) from None
+        except urllib.error.URLError as e:
+            raise TempoError("Không kết nối được tới %s (%s)" % (self.base, e.reason)) from None
+        text = resp.read().decode()
+
+        return json.loads(text) if text else None
+
+    def paged(self, path: str, params: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        url: Optional[str] = path
+        query: Optional[Dict[str, Any]] = dict(params, limit=PAGE_LIMIT, offset=0)
+        while url:
+            resp = self.request("GET", url, query) or {}
+            for item in resp.get("results") or []:
+                yield item
+            url = (resp.get("metadata") or {}).get("next")
+            query = None  # link "next" đã chứa sẵn query
+
+
+# --------------------------------------------------------------------------- helpers
+
+def parse_day(value: str) -> date:
+    v = value.strip().lower()
+    if v == "today":
+        return date.today()
+    if v == "yesterday":
+        return date.today() - timedelta(days=1)
+    try:
+        return datetime.strptime(v, "%Y-%m-%d").date()
+    except ValueError:
+        raise UsageError("Ngày không hợp lệ: %s (dùng today, yesterday hoặc YYYY-MM-DD)" % value) from None
+
+
+def resolve_range(args) -> Tuple[date, date]:
+    if args.week:
+        anchor = parse_day(args.date) if args.date else date.today()
+        start = anchor - timedelta(days=anchor.weekday())
+        return start, start + timedelta(days=6)
+    if args.date:
+        d = parse_day(args.date)
+        return d, d
+    start = parse_day(args.from_) if args.from_ else date.today()
+    end = parse_day(args.to) if args.to else start
+    if end < start:
+        raise UsageError("--to phải sau hoặc bằng --from")
+    if (end - start).days > MAX_RANGE_DAYS:
+        raise UsageError("Khoảng ngày tối đa %d ngày" % MAX_RANGE_DAYS)
+
+    return start, end
+
+
+def fmt_dur(seconds: Optional[int]) -> str:
+    seconds = int(seconds or 0)
+    h, m = divmod(seconds // 60, 60)
+    if h and m:
+        return "%dh%02dm" % (h, m)
+    return "%dh" % h if h else "%dm" % m
+
+
+def parse_duration(value: str) -> int:
+    v = value.strip().lower().replace(" ", "")
+    m = DURATION_RE.match(v)
+    if not v or not m or not (m.group(1) or m.group(2)):
+        raise UsageError("Thời lượng không hợp lệ: %s (ví dụ 2h, 30m, 1h30m, 1.5h)" % value)
+    seconds = int(round(float(m.group(1) or 0) * 3600)) + int(m.group(2) or 0) * 60
+    if seconds <= 0 or seconds > 24 * 3600:
+        raise UsageError("Thời lượng phải trong khoảng 1 phút đến 24h")
+
+    return seconds
+
+
+def parse_hhmm(value: str) -> str:
+    try:
+        return datetime.strptime(value.strip(), "%H:%M").strftime("%H:%M:00")
+    except ValueError:
+        raise UsageError("Giờ bắt đầu không hợp lệ: %s (dạng HH:MM)" % value) from None
+
+
+def parse_issue_id(value: str) -> int:
+    v = value.strip()
+    if not v.isdigit():
+        raise UsageError("Tempo cần issue id dạng số (ví dụ 74929), không phải key như %s. "
+                         "Tra id: <jira-site>/rest/api/3/issue/<KEY>?fields=id" % v)
+    return int(v)
+
+
+def short(text: str, n: int = 80) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def norm(text: str) -> str:
+    """So khớp không phân biệt hoa thường và dấu: 'lam task' == 'Làm task'."""
+    text = unicodedata.normalize("NFD", (text or "").replace("đ", "d").replace("Đ", "D"))
+    return "".join(c for c in text if not unicodedata.combining(c)).lower().strip()
+
+
+def clean_account_id(value: str) -> str:
+    """Nhận accountId, hoặc cả URL Profile (…/people/<id>?cloudId=…): bỏ phần đường dẫn và query."""
+    value = value.strip()
+    if "/people/" in value:
+        value = value.split("/people/", 1)[1]
+    value = re.split(r"[?#/]", value, maxsplit=1)[0]
+
+    return urllib.parse.unquote(value).strip()
+
+
+def range_params(start: date, end: date) -> Dict[str, str]:
+    return {"from": start.isoformat(), "to": end.isoformat()}
+
+
+def print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+# --------------------------------------------------------------------------- data
+
+def fetch_worklogs(cli: Client, account_id: str, start: date, end: date) -> List[Dict[str, Any]]:
+    items = list(cli.paged("/worklogs/user/%s" % urllib.parse.quote(account_id), range_params(start, end)))
+
+    return sorted(items, key=lambda w: (w.get("startDate", ""), w.get("startTime") or ""))
+
+
+def fetch_plans(cli: Client, account_id: str, start: date, end: date) -> List[Dict[str, Any]]:
+    """Plan kèm giờ theo ngày (plannedTime.days) — đã tính cả plan lặp lại (rule WEEKLY...).
+
+    Danh sách /plans/user không có giờ theo ngày, nên lấy chi tiết từng plan (1 request/plan;
+    mỗi tuần chỉ vài plan).
+    """
+    params = range_params(start, end)
+    plans = []
+    for plan in cli.paged("/plans/user/%s" % urllib.parse.quote(account_id), params):
+        if not ((plan.get("plannedTime") or {}).get("days") or {}).get("values"):
+            plan = cli.request("GET", "/plans/%s" % plan["id"], params) or plan
+        plans.append(plan)
+
+    return plans
+
+
+def fetch_required(cli: Client, account_id: str, start: date, end: date) -> Dict[str, int]:
+    resp = cli.request("GET", "/user-schedule/%s" % urllib.parse.quote(account_id), range_params(start, end)) or {}
+
+    return {r["date"]: int(r.get("requiredSeconds") or 0) for r in resp.get("results") or [] if r.get("date")}
+
+
+def fetch_attributes(cli: Client) -> Dict[str, Dict[str, Any]]:
+    """Work attribute (Log type, OT Type...) theo key. Không đọc được thì trả rỗng."""
+    try:
+        resp = cli.request("GET", "/work-attributes") or {}
+    except TempoError:
+        return {}
+
+    return {a["key"]: a for a in resp.get("results") or [] if a.get("key")}
+
+
+def find_attribute(attrs: Dict[str, Dict[str, Any]], name: str) -> Optional[Dict[str, Any]]:
+    for a in attrs.values():
+        if norm(a.get("name", "")) == norm(name):
+            return a
+    return None
+
+
+def attribute_value(attr: Dict[str, Any], wanted: str) -> str:
+    """Tên giá trị ('Làm task', 'lam task') -> id giá trị của STATIC_LIST."""
+    names: Dict[str, str] = attr.get("names") or {}
+    if not names:
+        return wanted
+    for value_id, label in names.items():
+        if norm(label) == norm(wanted) or value_id == wanted:
+            return value_id
+    raise UsageError("%s không có giá trị '%s'. Chọn một trong: %s" % (
+        attr.get("name"), wanted, ", ".join(names.values())))
+
+
+def plan_days(plan: Dict[str, Any], start: date, end: date) -> Iterator[Tuple[str, int]]:
+    """Số giây được book theo từng ngày của một plan, giới hạn trong [start, end]."""
+    values = ((plan.get("plannedTime") or {}).get("days") or {}).get("values") or []
+    if values:
+        for v in values:
+            day = v.get("date", "")
+            seconds = v.get("plannedSeconds", v.get("timePlannedSeconds", v.get("secondsPerDay", 0)))
+            if day and start.isoformat() <= day <= end.isoformat() and seconds:
+                yield day, int(seconds)
+        return
+    per_day = int(plan.get("plannedSecondsPerDay") or 0)
+    try:
+        d = max(parse_day(plan["startDate"]), start)
+        last = min(parse_day(plan["endDate"]), end)
+    except (KeyError, TempoError):
+        return
+    include_weekend = bool(plan.get("includeNonWorkingDays"))
+    while d <= last and per_day:
+        if include_weekend or d.weekday() < 5:
+            yield d.isoformat(), per_day
+        d += timedelta(days=1)
+
+
+def worklog_end(w: Dict[str, Any]) -> Optional[datetime]:
+    if not w.get("startTime") or not w.get("startDate"):
+        return None
+    start = datetime.strptime("%s %s" % (w["startDate"], w["startTime"][:8]), "%Y-%m-%d %H:%M:%S")
+
+    return start + timedelta(seconds=int(w.get("timeSpentSeconds") or 0))
+
+
+def total(worklogs: List[Dict[str, Any]]) -> int:
+    return sum(int(w.get("timeSpentSeconds", w.get("seconds", 0)) or 0) for w in worklogs)
+
+
+# --------------------------------------------------------------------------- views (cấu trúc --json ổn định)
+
+def worklog_view(w: Dict[str, Any], attrs: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    values: Dict[str, str] = {}
+    for v in ((w.get("attributes") or {}).get("values") or []):
+        attr = attrs.get(v.get("key"), {})
+        values[attr.get("name") or v.get("key", "")] = (attr.get("names") or {}).get(v.get("value"), v.get("value", ""))
+    issue_id = (w.get("issue") or {}).get("id")
+
+    return {"id": w.get("tempoWorklogId"), "issueId": str(issue_id) if issue_id is not None else None,
+            "date": w.get("startDate"), "startTime": (w.get("startTime") or "")[:5] or None,
+            "seconds": int(w.get("timeSpentSeconds") or 0), "description": w.get("description", ""),
+            "attributes": values}
+
+
+def plan_views(plan: Dict[str, Any], start: date, end: date) -> List[Dict[str, Any]]:
+    item = plan.get("planItem") or {}
+    item_type = (item.get("type") or "").upper() or None
+    item_id = str(item.get("id", "")) or None
+    base = {"planId": plan.get("id"), "itemType": item_type, "itemId": item_id,
+            "issueId": item_id if item_type == "ISSUE" else None,
+            "startTime": (plan.get("startTime") or "")[:5] or None, "description": plan.get("description") or ""}
+
+    return [dict(base, date=day, seconds=seconds) for day, seconds in plan_days(plan, start, end)]
+
+
+def plan_line(p: Dict[str, Any]) -> str:
+    label = "issue %s" % p["issueId"] if p["issueId"] else "%s %s" % ((p["itemType"] or "item").lower(), p["itemId"])
+    if p["startTime"]:
+        label = "%s  %s" % (p["startTime"], label)
+    if p["description"]:
+        label += " — " + short(p["description"], 40)
+
+    return label
+
+
+def print_worklogs(views: List[Dict[str, Any]], indent: str = "  ") -> None:
+    for w in views:
+        tags = ", ".join(v for v in w["attributes"].values() if v)
+        print("%s%s  %-7s issue %-8s %s#%s  %s" % (
+            indent, w["startTime"] or "--:--", fmt_dur(w["seconds"]), w["issueId"],
+            "[%s] " % tags if tags else "", w["id"], short(w["description"], 60)))
+
+
+# --------------------------------------------------------------------------- login
+
+def cmd_login(args, conf: Dict[str, Any]) -> None:
+    if not sys.stdin.isatty():
+        raise UsageError("tempo login phải chạy trực tiếp trong terminal của bạn.")
+    url = (args.url or conf.get("url") or DEFAULT_URL).rstrip("/")
+    if not url.startswith("https://"):
+        raise UsageError("URL phải bắt đầu bằng https://")
+    print("Tempo API: %s" % url)
+    old_token = read_secret(TOKEN_FILE)
+    token = getpass.getpass("Tempo API token (Tempo > Settings > API Integration)%s: " % (
+        " [Enter = giữ token cũ]" if old_token else "")).strip() or old_token
+    if not token:
+        raise UsageError("Tempo token trống.")
+    hint = conf.get("account_id", "")
+    account_id = clean_account_id(input("Jira accountId (Profile, phần cuối URL /people/<accountId>)%s: " % (
+        " [%s]" % hint if hint else "")) or hint)
+    if not ACCOUNT_ID_RE.match(account_id):
+        raise UsageError("accountId không hợp lệ: %s" % account_id)
+    today = date.today()
+    try:
+        fetch_worklogs(Client(url, token), account_id, today, today)  # kiểm tra token trước khi lưu
+        conf = {k: v for k, v in conf.items() if not k.startswith("jira_")}  # bỏ cấu hình Jira của bản cũ
+        conf.update({"url": url, "account_id": account_id})
+        write_private(CONF_FILE, json.dumps(conf, indent=2))
+        write_private(TOKEN_FILE, token)
+    finally:
+        token = ""
+    print("Đăng nhập OK. Token lưu ở %s (600)." % TOKEN_FILE)
+
+
+def cmd_logout(args, conf: Dict[str, Any]) -> None:
+    if os.path.exists(TOKEN_FILE):
+        os.remove(TOKEN_FILE)
+    print("Đã xóa token trên máy. Muốn vô hiệu hẳn: Tempo > Settings > API Integration > Revoke.")
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_me(cli: Client, conf: Dict[str, Any], args) -> None:
+    account_id = require_account_id(conf)
+    today = date.today()
+    logged = total(fetch_worklogs(cli, account_id, today, today))
+    if args.json:
+        print_json({"version": VERSION, "tempo": {"ok": True, "url": cli.base}, "accountId": account_id,
+                    "loggedTodaySeconds": logged})
+        return
+    print("Tempo: OK (%s)\naccountId: %s\nHôm nay đã log: %s" % (cli.base, account_id, fmt_dur(logged)))
+
+
+def cmd_worklogs(cli: Client, conf: Dict[str, Any], args) -> None:
+    start, end = resolve_range(args)
+    raw = fetch_worklogs(cli, require_account_id(conf), start, end)
+    if args.raw:
+        print_json(raw)
+        return
+    attrs = fetch_attributes(cli) if raw else {}
+    views = [worklog_view(w, attrs) for w in raw]
+    if args.json:
+        print_json({"from": start.isoformat(), "to": end.isoformat(), "totalSeconds": total(raw), "worklogs": views})
+        return
+    if not views:
+        print("Không có worklog từ %s đến %s." % (start, end))
+        return
+    by_day: Dict[str, List[Dict[str, Any]]] = {}
+    for w in views:
+        by_day.setdefault(w["date"] or "?", []).append(w)
+    for day in sorted(by_day):
+        print("== %s  (%s)" % (day, fmt_dur(total(by_day[day]))))
+        print_worklogs(by_day[day])
+    print("\nTổng: %s" % fmt_dur(total(raw)))
+
+
+def cmd_plans(cli: Client, conf: Dict[str, Any], args) -> None:
+    start, end = resolve_range(args)
+    raw = fetch_plans(cli, require_account_id(conf), start, end)
+    if args.raw:
+        print_json(raw)
+        return
+    views = sorted((v for p in raw for v in plan_views(p, start, end)),
+                   key=lambda v: (v["date"], v["startTime"] or "", v["itemId"] or ""))
+    if args.json:
+        print_json({"from": start.isoformat(), "to": end.isoformat(),
+                    "bookedSeconds": sum(v["seconds"] for v in views), "plans": views})
+        return
+    if not views:
+        print("Không có giờ được book từ %s đến %s." % (start, end))
+        return
+    by_day: Dict[str, List[Dict[str, Any]]] = {}
+    for v in views:
+        by_day.setdefault(v["date"], []).append(v)
+    for day in sorted(by_day):
+        print("== %s  (book %s)" % (day, fmt_dur(sum(v["seconds"] for v in by_day[day]))))
+        for v in by_day[day]:
+            print("  %-7s %s" % (fmt_dur(v["seconds"]), plan_line(v)))
+
+
+def build_day(cli: Client, account_id: str, d: date) -> Dict[str, Any]:
+    raw_worklogs = fetch_worklogs(cli, account_id, d, d)
+    raw_plans = fetch_plans(cli, account_id, d, d)
+    try:
+        required: Optional[int] = fetch_required(cli, account_id, d, d).get(d.isoformat())
+    except TempoError:
+        required = None
+    attrs = fetch_attributes(cli) if raw_worklogs else {}
+    worklogs = [worklog_view(w, attrs) for w in raw_worklogs]
+    bookings = sorted((v for p in raw_plans for v in plan_views(p, d, d)),
+                      key=lambda v: (v["startTime"] or "", v["itemId"] or ""))
+    logged = total(worklogs)
+
+    return {
+        "date": d.isoformat(), "weekday": d.strftime("%a"),
+        "requiredSeconds": required, "bookedSeconds": sum(b["seconds"] for b in bookings),
+        "loggedSeconds": logged, "remainingSeconds": max(required - logged, 0) if required is not None else None,
+        "bookings": bookings, "worklogs": worklogs,
+    }
+
+
+def cmd_day(cli: Client, conf: Dict[str, Any], args) -> None:
+    account_id = require_account_id(conf)
+    d = parse_day(args.day)
+    if args.raw:
+        print_json({"date": d.isoformat(), "plans": fetch_plans(cli, account_id, d, d),
+                    "worklogs": fetch_worklogs(cli, account_id, d, d)})
+        return
+    data = build_day(cli, account_id, d)
+    if args.json:
+        print_json(data)
+        return
+    need = fmt_dur(data["requiredSeconds"]) if data["requiredSeconds"] is not None else "?"
+    remain = fmt_dur(data["remainingSeconds"]) if data["remainingSeconds"] is not None else "?"
+    print("# %s (%s) — cần %s · book %s · đã log %s · còn %s\n" % (
+        data["date"], data["weekday"], need, fmt_dur(data["bookedSeconds"]), fmt_dur(data["loggedSeconds"]), remain))
+    print("Được book:")
+    for b in data["bookings"]:
+        print("  %-7s %s" % (fmt_dur(b["seconds"]), plan_line(b)))
+    if not data["bookings"]:
+        print("  (không có)")
+    print("\nĐã log:")
+    print_worklogs(data["worklogs"]) if data["worklogs"] else print("  (chưa có)")
+
+
+def cmd_attrs(cli: Client, conf: Dict[str, Any], args) -> None:
+    attrs = sorted(fetch_attributes(cli).values(), key=lambda a: a.get("name", ""))
+    views = [{"key": a["key"], "name": a.get("name"), "type": a.get("type"), "required": bool(a.get("required")),
+              "values": list((a.get("names") or {}).values())} for a in attrs]
+    if args.json:
+        print_json(views)
+        return
+    if not views:
+        print("Không đọc được work attribute (thiếu quyền hoặc không có).")
+        return
+    for a in views:
+        print("%s%s  (key %s)" % (a["name"], " — bắt buộc" if a["required"] else "", a["key"]))
+        for label in a["values"]:
+            print("  - %s" % label)
+
+
+def cmd_accounts(cli: Client, conf: Dict[str, Any], args) -> None:
+    params = {} if args.all else {"status": "OPEN"}
+    accounts = list(cli.paged("/accounts", params))
+    if args.q:
+        q = norm(args.q)
+        accounts = [a for a in accounts if q in norm(a.get("key", "") + " " + a.get("name", ""))]
+    views = sorted(({"key": a.get("key"), "name": a.get("name"), "status": a.get("status")} for a in accounts),
+                   key=lambda a: a["key"] or "")
+    if args.json:
+        print_json(views)
+        return
+    for a in views:
+        print("%-24s %s [%s]" % (a["key"], a["name"], a["status"]))
+    print("\n%d account" % len(views))
+
+
+def cmd_log(cli: Client, conf: Dict[str, Any], args) -> None:
+    account_id = require_account_id(conf)
+    issue_id = parse_issue_id(args.issue_id)
+    seconds = parse_duration(args.duration)
+    d = parse_day(args.date)
+    start_arg = parse_hhmm(args.start) if args.start else None
+    description = args.desc.strip()
+    if not description:
+        raise UsageError("--desc không được trống.")
+    if len(description) > 4000:
+        raise UsageError("--desc quá dài (>4000 ký tự).")
+
+    attrs = fetch_attributes(cli)
+    chosen: List[Tuple[Dict[str, Any], str]] = []
+    log_type = find_attribute(attrs, LOG_TYPE_ATTR)
+    if log_type:
+        chosen.append((log_type, args.type))
+    elif args.type != DEFAULT_LOG_TYPE:
+        raise UsageError("Không tìm thấy work attribute '%s' (xem: tempo attrs)" % LOG_TYPE_ATTR)
+    if args.ot:
+        ot = find_attribute(attrs, OT_ATTR)
+        if not ot:
+            raise UsageError("Không tìm thấy work attribute '%s' (xem: tempo attrs)" % OT_ATTR)
+        chosen.append((ot, args.ot))
+    attributes = [{"key": a["key"], "value": attribute_value(a, v)} for a, v in chosen]
+    given = {x["key"] for x in attributes}
+    missing = [a.get("name", a["key"]) for a in attrs.values() if a.get("required") and a["key"] not in given]
+    if missing:
+        raise UsageError("Thiếu work attribute bắt buộc: %s (xem: tempo attrs)" % ", ".join(missing))
+    attr_names = {a.get("name"): (a.get("names") or {}).get(x["value"], x["value"])
+                  for (a, _), x in zip(chosen, attributes)}
+
+    existing = fetch_worklogs(cli, account_id, d, d)
+    if start_arg:
+        start_time, how = start_arg, "given"
+    else:
+        ends = [e for e in (worklog_end(w) for w in existing) if e and e.date() == d]
+        start_time = max(ends).strftime("%H:%M:00") if ends else parse_hhmm(DEFAULT_START)
+        how = "after_last_worklog" if ends else "default"
+    body: Dict[str, Any] = {
+        "authorAccountId": account_id,
+        "issueId": issue_id,
+        "timeSpentSeconds": seconds,
+        "startDate": d.isoformat(),
+        "startTime": start_time,
+        "description": description,
+        "attributes": attributes,
+    }
+    logged = total(existing)
+    created: Dict[str, Any] = {}
+    if not args.dry_run:
+        created = cli.request("POST", "/worklogs", body=body) or {}
+
+    if args.json:
+        worklog = {"issueId": str(issue_id), "date": d.isoformat(), "startTime": start_time[:5],
+                   "startTimeSource": how, "seconds": seconds, "description": description, "attributes": attr_names}
+        print_json({"dryRun": bool(args.dry_run), "createdId": created.get("tempoWorklogId"), "worklog": worklog,
+                    "loggedBeforeSeconds": logged, "loggedAfterSeconds": logged + seconds})
+        return
+    how_text = {"given": "", "after_last_worklog": " (tự chọn: sau worklog cuối trong ngày)", "default": " (mặc định)"}
+    tags = " · ".join("%s: %s" % kv for kv in attr_names.items()) or "(không có attribute)"
+    print("Worklog: issue %s\n  %s · %s %s%s · %s\n  Mô tả: %s\n  Trong ngày: đã log %s → sau khi log %s" % (
+        issue_id, fmt_dur(seconds), d, start_time[:5], how_text[how], tags,
+        short(description, 200), fmt_dur(logged), fmt_dur(logged + seconds)))
+    print("\n[dry-run] Chưa gửi gì lên Tempo." if args.dry_run else "\nĐã log: #%s" % created.get("tempoWorklogId", "?"))
+
+
+# --------------------------------------------------------------------------- main
+
+def add_output_args(s: argparse.ArgumentParser, raw: bool = False) -> None:
+    s.add_argument("--json", action="store_true", help="in JSON gọn (cấu trúc ổn định, cho script/AI)")
+    if raw:
+        s.add_argument("--raw", action="store_true", help="in JSON gốc từ Tempo API (để debug)")
+
+
+def add_range_args(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--date", help="một ngày: today | yesterday | YYYY-MM-DD")
+    s.add_argument("--week", action="store_true", help="cả tuần (thứ 2 → CN) chứa --date hoặc hôm nay")
+    s.add_argument("--from", dest="from_", help="từ ngày")
+    s.add_argument("--to", help="đến ngày")
+    add_output_args(s, raw=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="tempo", description="Tempo Timesheets CLI (API token). Chỉ làm việc với Tempo.",
+                                epilog="Exit: 0 OK, 1 lỗi, 2 sai cú pháp/dữ liệu nhập, 3 cần login.")
+    p.add_argument("--version", action="version", version="tempo-cli %s" % VERSION)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("login", help="lưu Tempo token + accountId (chạy trong terminal)")
+    s.add_argument("--url", help="mặc định %s" % DEFAULT_URL)
+    sub.add_parser("logout", help="xóa token trên máy")
+
+    s = sub.add_parser("me", help="kiểm tra token")
+    add_output_args(s)
+
+    s = sub.add_parser("day", help="tổng quan 1 ngày: cần / được book / đã log")
+    s.add_argument("day", nargs="?", default="today")
+    add_output_args(s, raw=True)
+
+    s = sub.add_parser("plans", help="giờ được book")
+    add_range_args(s)
+
+    s = sub.add_parser("worklogs", help="giờ đã log")
+    add_range_args(s)
+
+    s = sub.add_parser("attrs", help="các trường của worklog (Log type, OT Type...) và giá trị")
+    add_output_args(s)
+
+    s = sub.add_parser("accounts", help="danh sách Tempo account")
+    s.add_argument("--q", help="lọc theo key/tên")
+    s.add_argument("--all", action="store_true", help="gồm cả account đã đóng")
+    add_output_args(s)
+
+    s = sub.add_parser("log", help="[GHI] tạo worklog")
+    s.add_argument("issue_id", help="Jira issue id dạng số (ví dụ 74929)")
+    s.add_argument("duration", help="2h | 30m | 1h30m | 1.5h")
+    s.add_argument("--desc", required=True, help="mô tả công việc")
+    s.add_argument("--type", default=DEFAULT_LOG_TYPE, help="Log type, mặc định '%s' (xem: tempo attrs)" % DEFAULT_LOG_TYPE)
+    s.add_argument("--ot", help="OT Type nếu là giờ OT, ví dụ OT-CS / OT-SD")
+    s.add_argument("--date", default="today")
+    s.add_argument("--start", help="HH:MM; mặc định ngay sau worklog cuối trong ngày, hoặc %s" % DEFAULT_START)
+    s.add_argument("--dry-run", action="store_true", help="chỉ in, không gửi")
+    add_output_args(s)
+
+    return p
+
+
+def make_client(conf: Dict[str, Any]) -> Client:
+    if not conf.get("url"):
+        raise AuthError("Chưa cấu hình. Chạy trong terminal: tempo login")
+    token = read_secret(TOKEN_FILE)
+    if not token:
+        raise AuthError("Chưa đăng nhập. Chạy trong terminal: tempo login")
+
+    return Client(conf["url"], token)
+
+
+COMMANDS = {
+    "me": cmd_me,
+    "day": cmd_day,
+    "plans": cmd_plans,
+    "worklogs": cmd_worklogs,
+    "attrs": cmd_attrs,
+    "accounts": cmd_accounts,
+    "log": cmd_log,
+}
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    conf = load_json(CONF_FILE)
+    try:
+        if args.cmd in ("login", "logout"):
+            {"login": cmd_login, "logout": cmd_logout}[args.cmd](args, conf)
+            return
+        COMMANDS[args.cmd](make_client(conf), conf, args)
+    except TempoError as e:
+        print("Lỗi: %s" % e, file=sys.stderr)
+        sys.exit(e.exit_code)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

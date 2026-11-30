@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(tempo me)",
+      "Bash(tempo day*)",
+      "Bash(tempo plans*)",
+      "Bash(tempo worklogs*)",
+      "Bash(tempo attrs)",
+      "Bash(tempo accounts*)"
+    ],
+    "ask": [
+      "Bash(tempo log *)",
+      "Bash(tempo logout*)"
+    ],
+    "deny": [
+      "Bash(tempo login*)",
+      "Read(~/.config/tempo/**)"
+    ]
+  },
+  "sandbox": {
+    "filesystem": {
+      "denyRead": [
+        "~/.config/tempo/token"
+      ]
+    }
+  }
+}
